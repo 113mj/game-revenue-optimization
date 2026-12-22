@@ -292,26 +292,27 @@ with tab3:
             total_playtime,
             total_gacha,
             total_spent,
-            churn_risk_score,
-            CASE
-                WHEN churn_risk_score >= 0.7 THEN 'High (≥0.7)'
-                WHEN churn_risk_score >= 0.4 THEN 'Medium (0.4–0.7)'
-                ELSE 'Low (<0.4)'
-            END AS risk_level
+            churn_risk_score
         FROM `{P}.user_daily_snapshot`
-        WHERE snapshot_date = (
-            SELECT MAX(snapshot_date) FROM `{P}.user_daily_snapshot`
+        WHERE snapshot_date > DATE_SUB(
+            (SELECT MAX(snapshot_date) FROM `{P}.user_daily_snapshot`), INTERVAL 14 DAY
         )
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY snapshot_date DESC) = 1
     """)
 
     if snap.empty:
         st.warning("스냅샷 데이터 없음")
     else:
-        high = snap[snap.risk_level == "High (≥0.7)"]
+        # 스코어는 확률이 아니라 상대 순위로 쓴다: 최근 14일 활성 유저 중 상위 20%가 고위험
+        RISK_COLORS = {"고위험 (상위 20%)": "#FF6B6B", "중위험 (20–50%)": "#FFD93D", "저위험 (하위 50%)": "#6BCB77"}
+        snap = snap.sort_values(["churn_risk_score", "user_id"], ascending=[False, True]).reset_index(drop=True)
+        top_share = (snap.index + 1) / len(snap)
+        snap["risk_level"] = np.select([top_share <= 0.2, top_share <= 0.5], list(RISK_COLORS)[:2], list(RISK_COLORS)[2])
+        high = snap[snap.risk_level == "고위험 (상위 20%)"]
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("전체 유저",        f"{len(snap):,}")
-        c2.metric("이탈 고위험",      f"{len(high):,}",
+        c1.metric("최근 14일 활성 유저",        f"{len(snap):,}")
+        c2.metric("이탈 고위험 (상위 20%)",      f"{len(high):,}",
                   f"{len(high)/len(snap)*100:.1f}%")
         c3.metric("평균 이탈 스코어",  f"{snap.churn_risk_score.mean():.3f}")
         c4.metric("유저 평균 결제액",  f"₩{snap.total_spent.mean():,.0f}")
@@ -322,11 +323,7 @@ with tab3:
         with col_l:
             fig = px.histogram(
                 snap, x="churn_risk_score", nbins=40, color="risk_level",
-                color_discrete_map={
-                    "High (≥0.7)":      "#FF6B6B",
-                    "Medium (0.4–0.7)": "#FFD93D",
-                    "Low (<0.4)":       "#6BCB77",
-                },
+                color_discrete_map=RISK_COLORS,
                 title="이탈 위험 스코어 분포",
                 labels={"churn_risk_score": "스코어", "count": "유저 수"},
             )
@@ -337,11 +334,7 @@ with tab3:
             fig = px.scatter(
                 sample, x="total_spent", y="churn_risk_score",
                 color="risk_level",
-                color_discrete_map={
-                    "High (≥0.7)":      "#FF6B6B",
-                    "Medium (0.4–0.7)": "#FFD93D",
-                    "Low (<0.4)":       "#6BCB77",
-                },
+                color_discrete_map=RISK_COLORS,
                 title="누적 결제액 vs 이탈 위험",
                 labels={"total_spent": "누적 결제액 (₩)", "churn_risk_score": "이탈 스코어"},
                 opacity=0.6,
@@ -350,7 +343,7 @@ with tab3:
 
         st.subheader("세그먼트별 요약")
         seg = (
-            snap.groupby("risk_level")
+            snap.groupby("risk_level", sort=False)
             .agg(
                 유저수=("user_id", "count"),
                 평균결제액=("total_spent", "mean"),
@@ -384,19 +377,17 @@ with tab3:
         st.subheader("🔍 SHAP 피처 중요도")
         st.caption("이탈 예측 모델이 어떤 요인을 가장 중요하게 보는지 설명합니다.")
 
-        CHURN_FEATURES = [
-            "max_level", "total_playtime", "total_gacha", "total_spent",
-            "active_days", "avg_daily_playtime", "avg_sessions", "max_consec_login",
-        ]
         FEATURE_KO = {
-            "max_level":          "최고 레벨",
-            "total_playtime":     "총 플레이타임",
-            "total_gacha":        "총 가챠 횟수",
-            "total_spent":        "누적 결제금액",
-            "active_days":        "활성 일수",
-            "avg_daily_playtime": "일 평균 플레이타임",
-            "avg_sessions":       "일 평균 세션 수",
-            "max_consec_login":   "최대 연속 로그인",
+            "days_since_last_login":  "마지막 접속 후 경과일",
+            "active_days_7d":         "최근 7일 접속일수",
+            "active_days_14d":        "최근 14일 접속일수",
+            "active_days_28d":        "최근 28일 접속일수",
+            "days_since_first_login": "첫 접속 후 경과일",
+            "playtime_28d":           "최근 28일 플레이타임",
+            "avg_daily_playtime":     "일 평균 플레이타임",
+            "avg_sessions":           "일 평균 세션 수",
+            "gacha_28d":              "최근 28일 가챠 횟수",
+            "past_total_spent":       "기준일까지 누적 결제금액",
         }
 
         try:
@@ -408,17 +399,17 @@ with tab3:
             model_dir = FPath("/dashboard/data/models")
             feat_path = FPath("/dashboard/data/features/churn_features.parquet")
 
-            if not feat_path.exists():
-                st.warning("모델 파일이 없습니다. DAG3를 먼저 실행해주세요.")
+            meta_path  = model_dir / "churn_meta.json"
+            churn_meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+
+            if not feat_path.exists() or "features" not in churn_meta:
+                st.warning("새 피처로 학습된 모델이 없습니다. DAG3를 먼저 실행해주세요.")
             else:
+                CHURN_FEATURES = churn_meta["features"]
                 feat_df = pd.read_parquet(feat_path).dropna(subset=CHURN_FEATURES)
                 sample  = feat_df[CHURN_FEATURES].sample(min(2000, len(feat_df)), random_state=42)
 
-                best_model = "xgb"
-                meta_path  = model_dir / "churn_meta.json"
-                if meta_path.exists():
-                    with open(meta_path) as f:
-                        best_model = json.load(f).get("best_churn_model", "xgb")
+                best_model = churn_meta.get("best_churn_model", "xgb")
 
                 try:
                     if best_model == "lgbm" and (model_dir / "churn_lgbm.txt").exists():
@@ -454,7 +445,7 @@ with tab3:
                 st.plotly_chart(fig, use_container_width=True)
 
                 top_feat = importance_df.iloc[-1]["feature"]
-                st.info(f"**가장 중요한 이탈 요인**: {top_feat} — 이 지표가 낮을수록 이탈 가능성이 높습니다.")
+                st.info(f"**가장 중요한 이탈 요인**: {top_feat}")
 
         except ImportError:
             st.warning("SHAP 패키지가 설치되지 않았습니다.")

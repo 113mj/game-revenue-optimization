@@ -1,14 +1,14 @@
 # Game Revenue Optimization System
 
 모바일 턴제 RPG **"Chronicle Tactics"** 의 유저 데이터를 기반으로 한 엔드투엔드 MLOps 포트폴리오입니다.  
-가상 유저 30,000명의 행동 데이터를 자동 생성하고, 데이터 파이프라인 자동화 · 이탈/LTV 예측 모델 · 실시간 대시보드까지 구현합니다.
+가상 유저 30,000명의 행동 데이터를 자동 생성하고, 데이터 파이프라인 자동화 · 이탈 · 향후 30일 결제액 예측 모델 · 실시간 대시보드까지 구현합니다.
 
 ---
 
 ## Architecture
 
 ```
-[Faker 데이터 생성]
+[NumPy 합성 데이터 생성]
        │
        ▼
   DAG 1 (매일 02:00)          GCS (Raw 데이터 - Parquet 파티션)
@@ -38,11 +38,11 @@
 
 | 구분 | 내용 |
 |---|---|
-| **데이터 생성** | Faker 기반 16개 테이블, 30,000 유저 × 약 10개월 |
+| **데이터 생성** | NumPy 난수 기반 16개 테이블, 30,000 유저 × 약 10개월 |
 | **파이프라인** | Airflow DAG 3개 (일별/주별 자동 실행) |
 | **스토리지** | GCS (raw), BigQuery (analytics) |
 | **ML 모델** | 이탈 예측 (XGBoost vs LightGBM, AUC 기준 자동 선택) |
-| **LTV 예측** | XGBoost vs LightGBM Regressor (RMSE 기준 자동 선택) |
+| **향후 30일 결제액 예측** | XGBoost vs LightGBM Regressor (RMSE 기준 자동 선택) |
 | **실험 추적** | MLflow — 파라미터·메트릭·모델 버전 관리 |
 | **A/B 테스트** | 보상 A(1,000) vs B(1,500) — Chi-square + DoWhy 인과추론(ATE) |
 | **설명 가능한 AI** | SHAP Feature Importance — 이탈 예측 주요 요인 시각화 |
@@ -56,7 +56,7 @@
 
 | Layer | Tools |
 |---|---|
-| Data Generation | Python, Faker, Pandas, NumPy |
+| Data Generation | Python, Pandas, NumPy |
 | Orchestration | Apache Airflow 2.9 (LocalExecutor) |
 | Storage | GCP Cloud Storage, BigQuery |
 | ML | XGBoost, LightGBM, scikit-learn |
@@ -85,6 +85,7 @@ game-revenue-optimization/
 │   ├── generate_analytics.py    # events/purchases/marketing_events
 │   ├── generate_snapshots.py    # user_daily_snapshot/daily_game_metrics
 │   ├── generate_inventory.py    # 유저 인벤토리
+│   ├── features.py              # 이탈/30일 결제액 모델 피처·라벨 (기준일 기반)
 │   ├── main.py                  # 실행 진입점 (backfill / incremental)
 │   └── upload_to_gcp.py         # GCS/BQ 업로드
 ├── dashboard/
@@ -114,7 +115,7 @@ game-revenue-optimization/
 | 테이블 | 설명 |
 |---|---|
 | events | 유저×날짜 행동 집계 |
-| purchases | 결제 로그 (누적 LTV 포함) |
+| purchases | 결제 로그 (`cumulative_amount`는 하루 안에서의 누적) |
 | marketing_events | A/B 그룹별 노출·클릭·전환 |
 
 ---
@@ -122,15 +123,23 @@ game-revenue-optimization/
 ## ML Pipeline
 
 ### 이탈 예측 (Churn Prediction)
-- **Target**: 최근 14일 미접속 → 이탈 (binary)
-- **Features**: 레벨, 플레이타임, 가챠 횟수, 결제금액, 활성일수, 평균 세션 등
+- **Target**: 기준일 이후 14일간 접속이 없으면 이탈 (binary)
+- **대상**: 기준일 직전 14일 안에 접속한 유저 (이미 떠난 유저 제외)
+- **Features**: 기준일 이전 기록만 사용 — 마지막 접속 후 경과일, 최근 7/14/28일 접속일수, 플레이타임 등
+- **평가**: 과거 기준일로 학습, 최근 기준일로 테스트 (시간 분할)
 - **모델 비교**: XGBoost vs LightGBM → AUC 높은 모델 자동 선택
 - **목표 성능**: AUC ≥ 0.75
+- **결과** (2026-12-21 데이터): LightGBM AUC 0.860, 위험 상위 20%에 실제 이탈자의 약 76% 포함
+- **한계**: "첫 접속이 최근일수록 위험"이라는 단순 규칙이 AUC 0.871, 상위 20% 포착 84.5%로 모델보다 높음
+- **대시보드 고위험 기준**: 최근 14일 활성 유저 중 스코어 상위 20%
 
-### LTV 예측 (LTV Prediction)
-- **Target**: 누적 결제 금액 (continuous)
-- **Features**: 레벨, 플레이타임, 가챠 횟수, 결제 횟수, 평균 결제금액
+### 향후 30일 결제액 예측 (MLflow 실험명 `ltv_prediction`)
+- **Target**: 기준일 이후 30일간의 실제 결제액 합계 (결제가 없으면 0)
+- **Features**: 기준일 이전의 결제 이력(누적액·횟수·평균·최근 결제 후 경과일)과 접속 행동
 - **모델 비교**: XGBoost vs LightGBM → RMSE 낮은 모델 자동 선택
+- **결과** (2026-12-21 데이터): LightGBM R² 0.182, RMSE 9,899원
+- **한계**: "결제 이력 유무별 평균"이라는 단순 규칙이 R² 0.240으로 모델보다 높음
+- 수정 전후 비교: `python analysis/compare_model_fix.py`
 
 ### 모델 자동 배포 흐름
 ```
@@ -157,7 +166,7 @@ DAG3 실행 → 두 모델 학습 → MLflow 메트릭 비교
 ## KPIs Tracked
 
 `DAU` · `MAU` · `DNU` · `ARPU` · `ARPPU` · `PUR` · `PCU` · `ACU`  
-`CTR` · `CVR` · `Churn AUC` · `LTV RMSE`
+`CTR` · `CVR` · `Churn AUC` · `30일 결제액 RMSE`
 
 ---
 
